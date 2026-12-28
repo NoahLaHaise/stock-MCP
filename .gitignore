@@ -4,3 +4,5 @@ Python/__pycache__/
 run.md
 Python/watchlist.json
 Python/watchlist.tmp
+Python/price_history.json
+Python/company_profiles.json

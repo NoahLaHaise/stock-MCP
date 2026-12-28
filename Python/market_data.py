@@ -1,13 +1,12 @@
-"""Adapters that fetch data from Yahoo Finance and TradingView and convert it into models."""
+"""Adapters that fetch data from Yahoo Finance and convert it into models."""
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any, TypeVar
 
 import pandas as pd
 import yfinance as yf
-from tradingview_screener import And, Or, Query, col
 
 from models import (
     AnalystRatings,
@@ -16,9 +15,7 @@ from models import (
     EarningsResult,
     FinancialHealth,
     Fundamentals,
-    Indicators,
     MarketProfile,
-    Mover,
     NewsArticle,
     OptionContract,
     OptionsChain,
@@ -27,7 +24,6 @@ from models import (
     Profitability,
     RatingChange,
     RecommendationTrend,
-    ScanResult,
     UpcomingEarnings,
     Valuation,
 )
@@ -387,268 +383,3 @@ class YahooFinance:
             )
             for change in changes.head(limit).itertuples()
         ]
-
-
-class TradingView:
-    """Market scans and technical indicators from the TradingView screener."""
-
-    BASE_INDICATORS = ("RSI", "MACD.macd", "MACD.signal", "BB.lower", "BB.upper")
-    EXCHANGES = ("NASDAQ", "NYSE")
-    SECURITY_TYPES = ("stock", "fund", "dr")
-    INTERVAL_SUFFIXES = {
-        "1m": "|1",
-        "5m": "|5",
-        "15m": "|15",
-        "30m": "|30",
-        "1h": "|60",
-        "2h": "|120",
-        "4h": "|240",
-        "1d": "",
-        "1wk": "|1W",
-        "1mo": "|1M",
-    }
-
-    TIMEFRAME_COLUMNS = {
-        "1d": "change",
-        "1w": "Perf.W",
-        "1m": "Perf.1M",
-        "3m": "Perf.3M",
-        "ytd": "Perf.YTD",
-        "1y": "Perf.Y",
-    }
-    SORT_COLUMNS = {
-        "relative_volume": "relative_volume_10d_calc",
-        "dollar_volume": "Value.Traded",
-        "volume": "volume",
-        "gap": "gap",
-        "premarket_change": "premarket_change",
-        "market_cap": "market_cap_basic",
-        "rsi": "RSI",
-    }
-    SCAN_COLUMNS = (
-        "name",
-        "description",
-        "sector",
-        "industry",
-        "close",
-        "change",
-        "change_abs",
-        "gap",
-        "premarket_change",
-        *(column for column in TIMEFRAME_COLUMNS.values() if column != "change"),
-        "volume",
-        "Value.Traded",
-        "average_volume_10d_calc",
-        "relative_volume_10d_calc",
-        "float_shares_outstanding",
-        "market_cap_basic",
-        "RSI",
-        "SMA50",
-        "SMA200",
-        "price_52_week_high",
-        "time",
-        "update_time",
-        "update_mode",
-        "current_session",
-    )
-    MARKET_TIMEZONE = "America/New_York"
-    MARKET_STATUS_TICKER = "AAPL"
-    DEFAULT_MIN_DOLLAR_VOLUME = 20_000_000
-    PREMARKET_MIN_MARKET_CAP = 300_000_000
-
-    def scan(
-        self,
-        timeframe: str = "1d",
-        sort_by: str = "change",
-        ascending: bool = False,
-        min_change_percent: float | None = None,
-        max_change_percent: float | None = None,
-        min_price: float | None = None,
-        min_market_cap: float | None = None,
-        max_market_cap: float | None = None,
-        min_dollar_volume: float | str | None = "auto",
-        min_volume: int | None = None,
-        min_relative_volume: float | None = None,
-        sectors: Sequence[str] | None = None,
-        min_rsi: float | None = None,
-        max_rsi: float | None = None,
-        above_sma50: bool | None = None,
-        above_sma200: bool | None = None,
-        max_pct_below_52w_high: float | None = None,
-        include_adrs: bool = True,
-        limit: int = 25,
-    ) -> ScanResult:
-        if timeframe not in self.TIMEFRAME_COLUMNS:
-            raise MarketDataError(f"Unsupported timeframe {timeframe}. Use one of: {', '.join(self.TIMEFRAME_COLUMNS)}")
-        change_column = self.TIMEFRAME_COLUMNS[timeframe]
-        sort_column = change_column if sort_by == "change" else self.SORT_COLUMNS.get(sort_by)
-        if sort_column is None:
-            raise MarketDataError(f"Unsupported sort_by {sort_by}. Use one of: change, {', '.join(self.SORT_COLUMNS)}")
-        if min_dollar_volume == "auto":
-            if sort_by == "premarket_change":
-                min_dollar_volume = None
-                min_market_cap = self.PREMARKET_MIN_MARKET_CAP if min_market_cap is None else min_market_cap
-            else:
-                min_dollar_volume = self.DEFAULT_MIN_DOLLAR_VOLUME
-        elif isinstance(min_dollar_volume, str):
-            raise MarketDataError('min_dollar_volume must be a number, null, or "auto".')
-
-        filters = [
-            col("exchange").isin(list(self.EXCHANGES)),
-            col("typespecs").has_none_of(["pre-ipo"]),
-            *self._range("close", min_price, None),
-            *self._range(change_column, min_change_percent, max_change_percent),
-            *self._range("market_cap_basic", min_market_cap, max_market_cap),
-            *self._range("Value.Traded", min_dollar_volume, None),
-            *self._range("volume", min_volume, None),
-            *self._range("relative_volume_10d_calc", min_relative_volume, None),
-            *self._range("RSI", min_rsi, max_rsi),
-            *self._side_of("SMA50", above_sma50),
-            *self._side_of("SMA200", above_sma200),
-        ]
-        if sectors:
-            filters.append(col("sector").isin(list(sectors)))
-        if max_pct_below_52w_high is not None:
-            filters.append(col("close").above_pct("price_52_week_high", 1 - max_pct_below_52w_high / 100))
-
-        common_stock = (col("type") == "stock", col("typespecs").has(["common"]))
-        query = Query().select(*self.SCAN_COLUMNS)
-        if include_adrs:
-            query = query.where(*filters).where2(Or(And(*common_stock), col("type") == "dr"))
-        else:
-            query = query.where(*filters, *common_stock)
-        total, rows = query.order_by(sort_column, ascending=ascending).limit(limit).get_scanner_data()
-
-        status = rows if not rows.empty else self._market_status()
-        first = status.iloc[0] if not status.empty else None
-        applied_filters = {
-            "min_price": min_price,
-            "min_change_percent": min_change_percent,
-            "max_change_percent": max_change_percent,
-            "min_market_cap": min_market_cap,
-            "max_market_cap": max_market_cap,
-            "min_dollar_volume": min_dollar_volume,
-            "min_volume": min_volume,
-            "min_relative_volume": min_relative_volume,
-            "sectors": list(sectors) if sectors else None,
-            "min_rsi": min_rsi,
-            "max_rsi": max_rsi,
-            "above_sma50": above_sma50,
-            "above_sma200": above_sma200,
-            "max_pct_below_52w_high": max_pct_below_52w_high,
-            "include_adrs": include_adrs,
-        }
-        return ScanResult(
-            as_of=self._market_time(status["update_time"].max(), DATETIME_FORMAT) if first is not None else None,
-            session=to_text(first["current_session"]) if first is not None else None,
-            trading_day=self._market_time(first["time"], DATE_FORMAT) if first is not None else None,
-            data_delay_minutes=self._delay_minutes(first["update_mode"]) if first is not None else None,
-            total_matches=total,
-            timeframe=timeframe,
-            sort_by=sort_by,
-            ascending=ascending,
-            applied_filters={name: value for name, value in applied_filters.items() if value is not None},
-            results=[self._mover(row, change_column) for _, row in rows.iterrows()],
-        )
-
-    def _market_status(self) -> pd.DataFrame:
-        _, rows = (
-            Query()
-            .select("time", "update_time", "update_mode", "current_session")
-            .where(col("name") == self.MARKET_STATUS_TICKER, col("exchange") == "NASDAQ")
-            .get_scanner_data()
-        )
-        return rows
-
-    @staticmethod
-    def _range(column: str, low: float | None, high: float | None) -> list:
-        bounds = []
-        if low is not None:
-            bounds.append(col(column) >= low)
-        if high is not None:
-            bounds.append(col(column) <= high)
-        return bounds
-
-    @staticmethod
-    def _side_of(column: str, above: bool | None) -> list:
-        if above is None:
-            return []
-        return [col("close") > col(column)] if above else [col("close") < col(column)]
-
-    @classmethod
-    def _market_time(cls, epoch_seconds: Any, date_format: str) -> str | None:
-        if epoch_seconds is None or pd.isna(epoch_seconds):
-            return None
-        return pd.Timestamp(epoch_seconds, unit="s", tz="UTC").tz_convert(cls.MARKET_TIMEZONE).strftime(date_format)
-
-    @staticmethod
-    def _delay_minutes(update_mode: Any) -> int | None:
-        mode = to_text(update_mode)
-        if mode == "streaming":
-            return 0
-        match = re.fullmatch(r"delayed_streaming_(\d+)", mode or "")
-        return int(match.group(1)) // 60 if match else None
-
-    @staticmethod
-    def _mover(row: pd.Series, change_column: str) -> Mover:
-        price = to_number(row["close"], RATIO_DIGITS)
-        high = to_number(row["price_52_week_high"], RATIO_DIGITS)
-        sma50 = to_number(row["SMA50"], RATIO_DIGITS)
-        sma200 = to_number(row["SMA200"], RATIO_DIGITS)
-        return Mover(
-            symbol=row["name"],
-            name=to_text(row["description"]),
-            sector=to_text(row["sector"]),
-            industry=to_text(row["industry"]),
-            price=to_price(row["close"]),
-            change_percent=to_number(row["change"]),
-            change_abs=to_price(row["change_abs"]),
-            timeframe_change_percent=to_number(row[change_column]),
-            gap_percent=to_number(row["gap"]),
-            premarket_change_percent=to_number(row["premarket_change"]),
-            perf_week_percent=to_number(row["Perf.W"]),
-            perf_month_percent=to_number(row["Perf.1M"]),
-            perf_3m_percent=to_number(row["Perf.3M"]),
-            perf_ytd_percent=to_number(row["Perf.YTD"]),
-            perf_year_percent=to_number(row["Perf.Y"]),
-            volume=to_int(row["volume"]),
-            dollar_volume=to_int(row["Value.Traded"]),
-            average_volume_10d=to_int(row["average_volume_10d_calc"]),
-            relative_volume_10d=to_number(row["relative_volume_10d_calc"]),
-            float_shares=to_int(row["float_shares_outstanding"]),
-            market_cap=to_int(row["market_cap_basic"]),
-            rsi=to_number(row["RSI"]),
-            pct_from_52w_high=to_number((price / high - 1) * 100) if price is not None and high else None,
-            above_sma50=price > sma50 if price is not None and sma50 is not None else None,
-            above_sma200=price > sma200 if price is not None and sma200 is not None else None,
-        )
-
-    def indicators(self, ticker: str, interval: str = "1d", additional: Sequence[str] = ()) -> Indicators:
-        if interval not in self.INTERVAL_SUFFIXES:
-            raise MarketDataError(f"Unsupported interval {interval}. Use one of: {', '.join(self.INTERVAL_SUFFIXES)}")
-        suffix = self.INTERVAL_SUFFIXES[interval]
-        columns = {name: f"{name}{suffix}" for name in (*self.BASE_INDICATORS, *additional)}
-        _, rows = (
-            Query()
-            .select("name", *columns.values())
-            .where(col("name") == ticker)
-            .where2(Or(*(col("type") == security_type for security_type in self.SECURITY_TYPES)))
-            .get_scanner_data()
-        )
-        if rows.empty:
-            raise NoDataError(f"No indicator data for {ticker}.")
-        row = rows.iloc[0]
-        return Indicators(
-            ticker=ticker,
-            interval=interval,
-            rsi=to_number(row[columns["RSI"]]),
-            macd=to_number(row[columns["MACD.macd"]]),
-            macd_signal=to_number(row[columns["MACD.signal"]]),
-            bollinger_lower=to_number(row[columns["BB.lower"]]),
-            bollinger_upper=to_number(row[columns["BB.upper"]]),
-            additional={name: self._indicator_value(row.get(columns[name])) for name in additional},
-        )
-
-    @staticmethod
-    def _indicator_value(value: Any) -> float | str | None:
-        return value if isinstance(value, str) else to_number(value)

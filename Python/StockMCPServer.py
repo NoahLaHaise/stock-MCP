@@ -1,11 +1,12 @@
 """MCP server exposing stock market data tools."""
 
+import os
 from pathlib import Path
 from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
 
-from market_data import TradingView, YahooFinance
+from market_data import YahooFinance
 from models import (
     AnalystRatings,
     EarningsReport,
@@ -18,43 +19,36 @@ from models import (
     WatchlistChange,
     WatchlistUpdate,
 )
+from screener import Screener
 from watchlist import Watchlist
 
 mcp = FastMCP("finance", host="0.0.0.0", port=8080)
 yahoo = YahooFinance()
-tradingview = TradingView()
-watchlist = Watchlist(Path(__file__).with_name("watchlist.json"))
+# systemd sets STATE_DIRECTORY for the deployed service, whose code directory is read-only.
+STATE_DIR = Path(os.getenv("STATE_DIRECTORY") or Path(__file__).parent)
+watchlist = Watchlist(STATE_DIR / "watchlist.json")
+screener = Screener(STATE_DIR)
+screener.keep_history_fresh()
 
 Sector = Literal[
-    "Commercial Services",
-    "Communications",
-    "Consumer Durables",
-    "Consumer Non-Durables",
-    "Consumer Services",
-    "Distribution Services",
-    "Electronic Technology",
-    "Energy Minerals",
-    "Finance",
-    "Government",
-    "Health Services",
-    "Health Technology",
-    "Industrial Services",
-    "Miscellaneous",
-    "Non-Energy Minerals",
-    "Process Industries",
-    "Producer Manufacturing",
-    "Retail Trade",
-    "Technology Services",
-    "Transportation",
+    "Basic Materials",
+    "Communication Services",
+    "Consumer Cyclical",
+    "Consumer Defensive",
+    "Energy",
+    "Financial Services",
+    "Healthcare",
+    "Industrials",
+    "Real Estate",
+    "Technology",
     "Utilities",
 ]
 
 GUIDELINES = """
 Stock Tools Guidelines:
 - All data is live market data. Do not use stock prices from your memory. The data returned here is your SINGLE source of truth, treat it as such.
-- TradingView data (scanner and indicators) may be delayed. Check data_delay_minutes, as_of and session in scanner results before calling a price current.
-- Stock prices, options, news, earnings, analyst ratings and fundamentals come from the yfinance library.
-- Indicators and market scans come from the TradingView library.
+- Scanner quotes are typically delayed 15-20 minutes. Check data_delay_minutes, as_of and session in scanner results before calling a price current.
+- All data comes from Yahoo Finance. Indicators and multi-day performance are calculated from its price history.
 - The watchlist is persistent: use get_watchlist, add_to_watchlist and remove_from_watchlist to manage it.
 """
 
@@ -86,7 +80,6 @@ def stock_scanner(
     above_sma50: bool | None = None,
     above_sma200: bool | None = None,
     max_pct_below_52w_high: float | None = None,
-    include_adrs: bool = True,
     limit: int = 25,
 ) -> ScanResult:
     """Screen NASDAQ and NYSE common stocks and ADRs (preferreds, units, warrants, ETFs and pre-IPO listings excluded).
@@ -96,7 +89,7 @@ def stock_scanner(
     sort_by="change" for the worst losers. min_relative_volume compares today's volume to the 10-day average
     (2 = twice normal). max_pct_below_52w_high keeps names within that percent of their 52-week high.
     above_sma50/above_sma200: True keeps closes above the moving average, False below. Market caps and dollar volume
-    are USD. Set a filter to null to disable it.
+    are USD. Set a filter to null to disable it. At most 100 results are returned.
 
     min_dollar_volume (USD traded today) defaults to "auto": $20M, except with sort_by="premarket_change", where
     today's volume is unreliable and a $300M min_market_cap is applied instead (unless you set one). Pass a number
@@ -105,7 +98,7 @@ def stock_scanner(
     The response includes session (pre_market/market/post_market/out_of_session), trading_day (the session the daily
     change refers to; on weekends this is the last trading day), as_of (US Eastern) and data_delay_minutes.
     total_matches counts every stock that passed the filters, not just the returned page."""
-    return tradingview.scan(
+    return screener.scan(
         timeframe=timeframe,
         sort_by=sort_by,
         ascending=ascending,
@@ -123,15 +116,14 @@ def stock_scanner(
         above_sma50=above_sma50,
         above_sma200=above_sma200,
         max_pct_below_52w_high=max_pct_below_52w_high,
-        include_adrs=include_adrs,
         limit=limit,
     )
 
 
 @mcp.tool()
 def stock_indicators(ticker: str, interval: str = "1d", addtl_indicators: list[str] | None = None) -> Indicators:
-    """Return RSI, MACD, and Bollinger Bands for a ticker on the given timeframe. interval: 1m/5m/15m/30m/1h/2h/4h/1d/1wk/1mo. Pass addtl_indicators to include extra TradingView columns on the same timeframe."""
-    return tradingview.indicators(ticker.upper(), interval, addtl_indicators or ())
+    """Return RSI, MACD, and Bollinger Bands for a ticker on the given timeframe. interval: 1m/5m/15m/30m/1h/2h/4h/1d/1wk/1mo. addtl_indicators adds any of: SMA<n>, EMA<n>, RSI<n> (e.g. SMA50), MACD.hist, ATR, ADX, ADX+DI, ADX-DI, Stoch.K, Stoch.D, CCI20, Mom, VWAP, open, high, low, close, volume, change."""
+    return screener.indicators(ticker.upper(), interval, addtl_indicators or ())
 
 
 @mcp.tool()
@@ -202,7 +194,7 @@ def _watchlist_update(ticker: str) -> WatchlistUpdate:
             ticker=ticker,
             move=yahoo.daily_move(ticker),
             trailing_pe=yahoo.trailing_pe(ticker),
-            indicators=tradingview.indicators(ticker),
+            indicators=screener.indicators(ticker),
         )
     except Exception as error:
         return WatchlistUpdate(ticker=ticker, error=str(error))
